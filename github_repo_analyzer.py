@@ -142,6 +142,13 @@ class GitHubAPIClient:
                     raise RuntimeError("Rate limit exceeded. Please wait or provide a GitHub token.")
                 else:
                     raise RuntimeError("Access forbidden. Check your token permissions.")
+            elif response.status == 409:
+                # Handle empty repository (no commits)
+                response_text = await response.text()
+                if 'empty' in response_text.lower():
+                    return []  # Return empty list for empty repositories
+                else:
+                    raise RuntimeError(f"GitHub API error {response.status}: {response_text}")
             elif response.status != 200:
                 raise RuntimeError(f"GitHub API error {response.status}: {await response.text()}")
 
@@ -236,7 +243,7 @@ class GitHubRepoAnalyzer:
                 size=repo_data['size'],
                 created_at=datetime.fromisoformat(repo_data['created_at'].replace('Z', '+00:00')),
                 updated_at=datetime.fromisoformat(repo_data['updated_at'].replace('Z', '+00:00')),
-                pushed_at=datetime.fromisoformat(repo_data['pushed_at'].replace('Z', '+00:00')),
+                pushed_at=datetime.fromisoformat(repo_data['pushed_at'].replace('Z', '+00:00')) if repo_data.get('pushed_at') else datetime.fromisoformat(repo_data['created_at'].replace('Z', '+00:00')),
 
                 # Activity metrics
                 **commits_data,
@@ -279,27 +286,32 @@ class GitHubRepoAnalyzer:
         one_year_ago = now - timedelta(days=365)
 
         # Get commits from the last year
-        commits = await self.client.get_paginated(
-            f"repos/{owner}/{repo}/commits",
-            params={'since': one_year_ago.isoformat()},
-            max_pages=10  # Limit to avoid excessive API calls
-        )
+        try:
+            commits = await self.client.get_paginated(
+                f"repos/{owner}/{repo}/commits",
+                params={'since': one_year_ago.isoformat()},
+                max_pages=10  # Limit to avoid excessive API calls
+            )
+        except Exception:
+            # If we can't get commits (empty repo), return zero values
+            commits = []
 
         commits_30_days = 0
         commits_90_days = 0
         commits_year = len(commits)
 
         for commit in commits:
-            commit_date = datetime.fromisoformat(
-                commit['commit']['author']['date'].replace('Z', '+00:00')
-            )
-            if commit_date >= thirty_days_ago:
-                commits_30_days += 1
-            if commit_date >= ninety_days_ago:
-                commits_90_days += 1
-
-        # Get total commits (approximate from repository data)
-        repo_data = await self.client._make_request(f"repos/{owner}/{repo}")
+            try:
+                commit_date = datetime.fromisoformat(
+                    commit['commit']['author']['date'].replace('Z', '+00:00')
+                )
+                if commit_date >= thirty_days_ago:
+                    commits_30_days += 1
+                if commit_date >= ninety_days_ago:
+                    commits_90_days += 1
+            except (KeyError, ValueError):
+                # Skip malformed commit data
+                continue
 
         return {
             'total_commits': len(commits),  # This is last year's commits, not total
@@ -310,10 +322,14 @@ class GitHubRepoAnalyzer:
 
     async def _get_contributors_analysis(self, owner: str, repo: str) -> Dict[str, Any]:
         """Analyze contributor activity and engagement."""
-        contributors = await self.client.get_paginated(
-            f"repos/{owner}/{repo}/contributors",
-            max_pages=3
-        )
+        try:
+            contributors = await self.client.get_paginated(
+                f"repos/{owner}/{repo}/contributors",
+                max_pages=3
+            )
+        except Exception:
+            # If we can't get contributors (empty repo), use empty list
+            contributors = []
 
         # Get recent commits to analyze active contributors
         from datetime import timezone
@@ -321,26 +337,34 @@ class GitHubRepoAnalyzer:
         thirty_days_ago = now - timedelta(days=30)
         ninety_days_ago = now - timedelta(days=90)
 
-        recent_commits = await self.client.get_paginated(
-            f"repos/{owner}/{repo}/commits",
-            params={'since': ninety_days_ago.isoformat()},
-            max_pages=5
-        )
+        try:
+            recent_commits = await self.client.get_paginated(
+                f"repos/{owner}/{repo}/commits",
+                params={'since': ninety_days_ago.isoformat()},
+                max_pages=5
+            )
+        except Exception:
+            # If we can't get commits (empty repo), use empty list
+            recent_commits = []
 
         # Count active contributors
         contributors_30_days = set()
         contributors_90_days = set()
 
         for commit in recent_commits:
-            commit_date = datetime.fromisoformat(
-                commit['commit']['author']['date'].replace('Z', '+00:00')
-            )
-            author = commit['commit']['author']['name']
+            try:
+                commit_date = datetime.fromisoformat(
+                    commit['commit']['author']['date'].replace('Z', '+00:00')
+                )
+                author = commit['commit']['author']['name']
 
-            if commit_date >= thirty_days_ago:
-                contributors_30_days.add(author)
-            if commit_date >= ninety_days_ago:
-                contributors_90_days.add(author)
+                if commit_date >= thirty_days_ago:
+                    contributors_30_days.add(author)
+                if commit_date >= ninety_days_ago:
+                    contributors_90_days.add(author)
+            except (KeyError, ValueError):
+                # Skip malformed commit data
+                continue
 
         # Top contributors
         top_contributors = [(c['login'], c['contributions']) for c in contributors[:10]]
@@ -475,9 +499,14 @@ class GitHubRepoAnalyzer:
 
         # Maintenance score based on recent activity and health indicators
         from datetime import timezone
-        days_since_push = (datetime.now(timezone.utc) - datetime.fromisoformat(
-            repo_data['pushed_at'].replace('Z', '+00:00')
-        )).days
+
+        # Handle case where repository has never been pushed to (empty repo)
+        if repo_data.get('pushed_at'):
+            pushed_at = datetime.fromisoformat(repo_data['pushed_at'].replace('Z', '+00:00'))
+        else:
+            pushed_at = datetime.fromisoformat(repo_data['created_at'].replace('Z', '+00:00'))
+
+        days_since_push = (datetime.now(timezone.utc) - pushed_at).days
 
         recency_score = max(0, 10 - (days_since_push / 7))  # Recent activity
         maintenance_score = min(10, recency_score)
@@ -661,7 +690,7 @@ async def main():
 
     args = parser.parse_args()
 
-    console = Console()
+    console = Console(force_terminal=True, legacy_windows=False)
 
     try:
         # Validate repository format
